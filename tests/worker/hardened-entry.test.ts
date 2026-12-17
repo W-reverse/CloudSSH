@@ -157,7 +157,7 @@ describe('hardened-entry security controls', () => {
     expect(res.headers.get('Permissions-Policy')).toContain('camera=()');
   });
 
-  it('hardens session cookies to SameSite=Strict and 12h Max-Age on login, preserving Max-Age=0 on logout', async () => {
+  it('stores only HMAC-hashed session tokens in UserDBDO and enforces server-side 12h TTL', async () => {
     // 1. Test logout cookie keeps Max-Age=0 and gets SameSite=Strict
     const logoutRes = await hardenedWorker.fetch(
       new Request('https://ssh.example.com/api/auth/logout', { method: 'POST' }),
@@ -169,13 +169,16 @@ describe('hardened-entry security controls', () => {
     expect(logoutCookie).toContain('Max-Age=0');
     expect(logoutCookie).toContain('SameSite=Strict');
 
-    // 2. Test real password login cookie gets Max-Age=43200 and SameSite=Strict
+    // 2. Build stateful mock UserDBDO simulating real SQLite sessions table (7-day DB TTL)
     const keyBytes = new Uint8Array(32).fill(7);
     const keyB64 = Buffer.from(keyBytes).toString('base64url');
     const verifier = new Uint8Array(await crypto.subtle.digest('SHA-256', keyBytes));
     const verifierB64 = Buffer.from(verifier).toString('base64url');
     const saltB64 = Buffer.from(new Uint8Array(16).fill(1)).toString('base64url');
     const hash = `pbkdf2$sha256$600000$${saltB64}$${verifierB64}`;
+
+    const storedSessionTokens = new Set<string>();
+    const deletedSessionTokens: string[] = [];
 
     const customDbStub = {
       fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -186,8 +189,37 @@ describe('hardened-entry security controls', () => {
           return Response.json({ id: 1, github_id: -1, username: 'admin', avatar_url: null });
         }
         if (url.includes('/internal/session/create')) {
-          const reqBody = typeof input === 'object' && 'json' in input ? await input.json<{ token: string }>() : JSON.parse(String(init?.body ?? '{}'));
-          return Response.json({ token: reqBody.token });
+          const reqBody =
+            typeof input === 'object' && 'json' in input
+              ? await input.json<{ token: string }>()
+              : JSON.parse(String(init?.body ?? '{}'));
+          // Verify upstream UserDBDO proposed-token validation rule holds
+          expect(reqBody.token.startsWith('-1:')).toBe(true);
+          expect(/^[^:\s]+:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$/.test(reqBody.token)).toBe(true);
+          storedSessionTokens.add(reqBody.token);
+          return Response.json({
+            token: reqBody.token,
+            expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+          });
+        }
+        if (url.includes('/internal/session/verify')) {
+          const reqBody =
+            typeof input === 'object' && 'json' in input
+              ? await input.json<{ token: string }>()
+              : JSON.parse(String(init?.body ?? '{}'));
+          if (storedSessionTokens.has(reqBody.token)) {
+            return Response.json({ id: 1, github_id: -1, username: 'admin', avatar_url: null });
+          }
+          return Response.json({ error: 'Invalid or expired session' }, { status: 401 });
+        }
+        if (url.includes('/internal/session/delete')) {
+          const reqBody =
+            typeof input === 'object' && 'json' in input
+              ? await input.json<{ token: string }>()
+              : JSON.parse(String(init?.body ?? '{}'));
+          storedSessionTokens.delete(reqBody.token);
+          deletedSessionTokens.push(reqBody.token);
+          return Response.json({ success: true });
         }
         return Response.json({ ok: true });
       }),
@@ -202,24 +234,118 @@ describe('hardened-entry security controls', () => {
       } as unknown as DurableObjectNamespace,
     });
 
-    const loginRes = await hardenedWorker.fetch(
-      new Request('https://ssh.example.com/api/auth/password/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Origin: 'https://ssh.example.com',
-        },
-        body: JSON.stringify({ key: keyB64 }),
-      }),
-      env,
-      makeCtx()
-    );
-    expect(loginRes.status).toBe(200);
-    const loginCookie = loginRes.headers.get('Set-Cookie') || '';
-    expect(loginCookie).toContain('session=');
-    expect(loginCookie).toContain('Max-Age=43200');
-    expect(loginCookie).toContain('SameSite=Strict');
-    expect(loginCookie).toContain('HttpOnly');
-    expect(loginCookie).toContain('Secure');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-17T00:00:00.000Z'));
+
+      // 3. Login produces signed envelope cookie + hashed DB token only
+      const loginRes = await hardenedWorker.fetch(
+        new Request('https://ssh.example.com/api/auth/password/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://ssh.example.com',
+          },
+          body: JSON.stringify({ key: keyB64 }),
+        }),
+        env,
+        makeCtx()
+      );
+      expect(loginRes.status).toBe(200);
+      const loginCookie = loginRes.headers.get('Set-Cookie') || '';
+      expect(loginCookie).toContain('session=v1.');
+      expect(loginCookie).toContain('Max-Age=43200');
+      expect(loginCookie).toContain('SameSite=Strict');
+      expect(loginCookie).toContain('HttpOnly');
+      expect(loginCookie).toContain('Secure');
+
+      const cookiePair = loginCookie.split(';')[0]; // session=v1.<exp>.<raw>.<mac>
+      const cookieVal = cookiePair.slice('session='.length);
+      const [ver, expStr, rawToken, macHex] = cookieVal.split('.');
+      expect(ver).toBe('v1');
+      expect(rawToken.startsWith('-1:')).toBe(true);
+      expect(macHex).toMatch(/^[0-9a-f]{64}$/);
+
+      // Database MUST store ONLY `-1:h:<64-hex>`, NEVER the raw token
+      expect(storedSessionTokens.size).toBe(1);
+      const [dbToken] = [...storedSessionTokens];
+      expect(dbToken).toMatch(/^-1:h:[0-9a-f]{64}$/);
+      expect(dbToken).not.toBe(rawToken);
+      expect(dbToken).not.toContain(rawToken);
+
+      // 4. Within 12h: authenticated /api/auth/me succeeds (preserving sibling cookies)
+      const meOk = await hardenedWorker.fetch(
+        new Request('https://ssh.example.com/api/auth/me', {
+          headers: { Cookie: `CF_Authorization=eyJ.abc.def; ${cookiePair}` },
+        }),
+        env,
+        makeCtx()
+      );
+      expect(meOk.status).toBe(200);
+
+      // 5. Security attacks rejected before reaching UserDBDO:
+      // 5a. Raw unsigned token rejected
+      const rawReplay = await hardenedWorker.fetch(
+        new Request('https://ssh.example.com/api/auth/me', {
+          headers: { Cookie: `session=${rawToken}` },
+        }),
+        env,
+        makeCtx()
+      );
+      expect(rawReplay.status).toBe(401);
+
+      // 5b. Leaked DB hash replayed as cookie rejected
+      const dbHashReplay = await hardenedWorker.fetch(
+        new Request('https://ssh.example.com/api/auth/me', {
+          headers: { Cookie: `session=${dbToken}` },
+        }),
+        env,
+        makeCtx()
+      );
+      expect(dbHashReplay.status).toBe(401);
+
+      // 5c. Tampered expiry timestamp rejected
+      const tamperedExp = Number(expStr) + 60_000;
+      const tamperedRes = await hardenedWorker.fetch(
+        new Request('https://ssh.example.com/api/auth/me', {
+          headers: { Cookie: `session=v1.${tamperedExp}.${rawToken}.${macHex}` },
+        }),
+        env,
+        makeCtx()
+      );
+      expect(tamperedRes.status).toBe(401);
+
+      // 5d. Duplicate session cookies rejected (cookie shadowing defense)
+      const dupRes = await hardenedWorker.fetch(
+        new Request('https://ssh.example.com/api/auth/me', {
+          headers: { Cookie: `${cookiePair}; ${cookiePair}` },
+        }),
+        env,
+        makeCtx()
+      );
+      expect(dupRes.status).toBe(401);
+
+      // 6. Advance time past 12 hours (still well inside DB's 7-day TTL!):
+      //    Server MUST reject with 401 AND schedule async purge of the DB row!
+      vi.advanceTimersByTime(12 * 60 * 60 * 1000 + 1000);
+      const waitUntilPromises: Promise<unknown>[] = [];
+      const expiredCtx = makeCtx();
+      (expiredCtx as unknown as { waitUntil: (p: Promise<unknown>) => void }).waitUntil = (p) => {
+        waitUntilPromises.push(p);
+      };
+      const expiredRes = await hardenedWorker.fetch(
+        new Request('https://ssh.example.com/api/auth/me', {
+          headers: { Cookie: cookiePair },
+        }),
+        env,
+        expiredCtx
+      );
+      expect(expiredRes.status).toBe(401);
+      await Promise.all(waitUntilPromises);
+      expect(deletedSessionTokens).toContain(dbToken);
+      expect(storedSessionTokens.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
