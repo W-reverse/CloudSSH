@@ -3,18 +3,14 @@ import hardenedWorker, { type HardenedEnv } from '../../src/worker/hardened-entr
 
 const VALID_AUD = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const OWNER_EMAIL = 'owner@example.com';
-const VALID_HASH =
-  'pbkdf2$sha256$600000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+const ALLOWED_TEAM = 'example-team';
 
 function makeUserDbStub() {
   return {
     fetch: vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes('/internal/admin-github-binding')) {
-        return Response.json({ binding: null });
-      }
-      if (url.includes('/internal/session/delete')) {
-        return Response.json({ ok: true });
+      if (url.includes('/internal/access-user')) {
+        return Response.json({ id: 1, github_id: -2, username: 'owner', avatar_url: null });
       }
       return Response.json({ ok: true });
     }),
@@ -35,11 +31,12 @@ function makeEnv(overrides: Partial<HardenedEnv> = {}): HardenedEnv {
     RDP_AUTHORITY: {} as DurableObjectNamespace,
     BASE_URL: 'https://ssh.example.com',
     REQUIRE_AUTH: 'true',
+    CF_ACCESS: 'true',
     IDLE_TIMEOUT: '15m',
     DEBUG_MODE: 'false',
     ALLOWED_ACCESS_AUD: VALID_AUD,
     ALLOWED_ACCESS_EMAIL: OWNER_EMAIL,
-    ADMIN_PASSWORD_HASH: VALID_HASH,
+    ALLOWED_CF_TEAM: ALLOWED_TEAM,
     ...overrides,
   };
 }
@@ -52,7 +49,7 @@ function makeCtx(aud = VALID_AUD, email: string | undefined = OWNER_EMAIL) {
   } as unknown as ExecutionContext;
 }
 
-describe('hardened-entry security controls', () => {
+describe('hardened-entry strict cf_access + SSH CA controls', () => {
   it('blocks requests without Cloudflare Access context (fail closed)', async () => {
     const res = await hardenedWorker.fetch(new Request('https://ssh.example.com/api/config'), makeEnv());
     expect(res.status).toBe(403);
@@ -87,16 +84,23 @@ describe('hardened-entry security controls', () => {
     expect(res.status).toBe(403);
   });
 
-  it('blocks requests if ADMIN_PASSWORD_HASH is missing (fail closed)', async () => {
-    const res = await hardenedWorker.fetch(
+  it('fails closed if CF_ACCESS is not true or ADMIN_PASSWORD_HASH is accidentally set', async () => {
+    const resNoFlag = await hardenedWorker.fetch(
       new Request('https://ssh.example.com/api/config'),
-      makeEnv({ ADMIN_PASSWORD_HASH: '' }),
+      makeEnv({ CF_ACCESS: 'false' }),
       makeCtx()
     );
-    expect(res.status).toBe(403);
+    expect(resNoFlag.status).toBe(403);
+
+    const resWithPwd = await hardenedWorker.fetch(
+      new Request('https://ssh.example.com/api/config'),
+      makeEnv({ ADMIN_PASSWORD_HASH: 'pbkdf2$sha256$600000$AAAA$BBBB' }),
+      makeCtx()
+    );
+    expect(resWithPwd.status).toBe(403);
   });
 
-  it('blocks disabled surfaces: SSH sharing, MCP, RDP, and GitHub OAuth', async () => {
+  it('blocks disabled surfaces: SSH sharing, MCP, RDP, password login, and GitHub OAuth', async () => {
     const disabledUrls = [
       'https://ssh.example.com/api/share/claim',
       'https://ssh.example.com/api/shares/abc',
@@ -106,6 +110,7 @@ describe('hardened-entry security controls', () => {
       'https://ssh.example.com/api/mcp/config',
       'https://ssh.example.com/rdp/',
       'https://ssh.example.com/api/rdp/profiles',
+      'https://ssh.example.com/api/auth/password/login',
       'https://ssh.example.com/api/auth/github',
       'https://ssh.example.com/api/auth/callback',
       'https://ssh.example.com/api/admin/github-binding',
@@ -118,7 +123,7 @@ describe('hardened-entry security controls', () => {
     }
   });
 
-  it('sanitizes /api/config and injects strict security headers for authorized owner', async () => {
+  it('exposes cf_access mode (enabling Cloudflare SSH CA) while hiding disabled features', async () => {
     const ctx = makeCtx();
     const res = await hardenedWorker.fetch(
       new Request('https://ssh.example.com/api/config'),
@@ -134,7 +139,8 @@ describe('hardened-entry security controls', () => {
     expect(res.headers.get('Cache-Control')).toBe('no-store');
 
     const data = await res.json<Record<string, unknown>>();
-    expect(data.authMode).toBe('password');
+    expect(data.authMode).toBe('cf_access');
+    expect(data.cfAccessEmail).toBe(OWNER_EMAIL);
     expect(data.githubAuthRequired).toBe(true);
     expect(data.sshSharingEnabled).toBe(false);
     expect(data.rdpEnabled).toBe(false);
@@ -145,207 +151,68 @@ describe('hardened-entry security controls', () => {
     expect((ctx.access as { getIdentity: ReturnType<typeof vi.fn> }).getIdentity).toHaveBeenCalledTimes(1);
   });
 
-  it('adds hardened CSP and headers to root HTML response', async () => {
-    const res = await hardenedWorker.fetch(
+  it('adds hardened CSP and headers to root HTML response and supports Access logout', async () => {
+    const htmlRes = await hardenedWorker.fetch(
       new Request('https://ssh.example.com/'),
       makeEnv(),
       makeCtx()
     );
-    expect(res.status).toBe(200);
-    expect(res.headers.get('Content-Security-Policy')).toContain("form-action 'self'");
-    expect(res.headers.get('X-Robots-Tag')).toContain('noindex');
-    expect(res.headers.get('Permissions-Policy')).toContain('camera=()');
-  });
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get('Content-Security-Policy')).toContain("form-action 'self'");
+    expect(htmlRes.headers.get('X-Robots-Tag')).toContain('noindex');
+    expect(htmlRes.headers.get('Permissions-Policy')).toContain('camera=()');
 
-  it('stores only HMAC-hashed session tokens in UserDBDO and enforces server-side 12h TTL', async () => {
-    // 1. Test logout cookie keeps Max-Age=0 and gets SameSite=Strict
     const logoutRes = await hardenedWorker.fetch(
       new Request('https://ssh.example.com/api/auth/logout', { method: 'POST' }),
       makeEnv(),
       makeCtx()
     );
     expect(logoutRes.status).toBe(200);
-    const logoutCookie = logoutRes.headers.get('Set-Cookie') || '';
-    expect(logoutCookie).toContain('Max-Age=0');
-    expect(logoutCookie).toContain('SameSite=Strict');
+    const logoutJson = await logoutRes.json<Record<string, unknown>>();
+    expect(logoutJson.authMode).toBe('cf_access');
+    expect(logoutJson.logoutUrl).toBe('/cdn-cgi/access/logout');
+    expect(logoutRes.headers.get('Set-Cookie')).toContain('SameSite=Strict');
+  });
 
-    // 2. Build stateful mock UserDBDO simulating real SQLite sessions table (7-day DB TTL)
-    const keyBytes = new Uint8Array(32).fill(7);
-    const keyB64 = Buffer.from(keyBytes).toString('base64url');
-    const verifier = new Uint8Array(await crypto.subtle.digest('SHA-256', keyBytes));
-    const verifierB64 = Buffer.from(verifier).toString('base64url');
-    const saltB64 = Buffer.from(new Uint8Array(16).fill(1)).toString('base64url');
-    const hash = `pbkdf2$sha256$600000$${saltB64}$${verifierB64}`;
-
-    const storedSessionTokens = new Set<string>();
-    const deletedSessionTokens: string[] = [];
-
-    const customDbStub = {
-      fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        if (url.includes('/internal/admin-github-binding')) return Response.json({ binding: null });
-        if (url.includes('/internal/login-throttle')) return Response.json({ allowed: true, retryAfterSec: 0 });
-        if (url.includes('/internal/local-admin-user')) {
-          return Response.json({ id: 1, github_id: -1, username: 'admin', avatar_url: null });
-        }
-        if (url.includes('/internal/session/create')) {
-          const reqBody =
-            typeof input === 'object' && 'json' in input
-              ? await input.json<{ token: string }>()
-              : JSON.parse(String(init?.body ?? '{}'));
-          // Verify upstream UserDBDO proposed-token validation rule holds
-          expect(reqBody.token.startsWith('-1:')).toBe(true);
-          expect(/^[^:\s]+:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$/.test(reqBody.token)).toBe(true);
-          storedSessionTokens.add(reqBody.token);
-          return Response.json({
-            token: reqBody.token,
-            expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-          });
-        }
-        if (url.includes('/internal/session/verify')) {
-          const reqBody =
-            typeof input === 'object' && 'json' in input
-              ? await input.json<{ token: string }>()
-              : JSON.parse(String(init?.body ?? '{}'));
-          if (storedSessionTokens.has(reqBody.token)) {
-            return Response.json({ id: 1, github_id: -1, username: 'admin', avatar_url: null });
-          }
-          return Response.json({ error: 'Invalid or expired session' }, { status: 401 });
-        }
-        if (url.includes('/internal/session/delete')) {
-          const reqBody =
-            typeof input === 'object' && 'json' in input
-              ? await input.json<{ token: string }>()
-              : JSON.parse(String(init?.body ?? '{}'));
-          storedSessionTokens.delete(reqBody.token);
-          deletedSessionTokens.push(reqBody.token);
-          return Response.json({ success: true });
-        }
-        return Response.json({ ok: true });
+  it('pins /api/cf-ssh-ca/sign to ALLOWED_CF_TEAM and blocks cross-origin or spoofed token calls', async () => {
+    // 1. Cross-origin rejected
+    const crossOrigin = await hardenedWorker.fetch(
+      new Request('https://ssh.example.com/api/cf-ssh-ca/sign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example.com' },
+        body: JSON.stringify({ publicKey: 'ecdsa-sha2-nistp256 AAAA', teamName: ALLOWED_TEAM }),
       }),
-    } as unknown as DurableObjectStub;
+      makeEnv(),
+      makeCtx()
+    );
+    expect(crossOrigin.status).toBe(403);
 
-    const env = makeEnv({
-      ADMIN_PASSWORD_HASH: hash,
-      USER_DB: {
-        idFromName: vi.fn((name: string) => name as unknown as DurableObjectId),
-        get: vi.fn(() => customDbStub),
-        getByName: vi.fn(() => customDbStub),
-      } as unknown as DurableObjectNamespace,
-    });
+    // 2. Wrong team domain rejected (prevents SSRF to arbitrary cloudflareaccess.com teams)
+    const wrongTeam = await hardenedWorker.fetch(
+      new Request('https://ssh.example.com/api/cf-ssh-ca/sign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://ssh.example.com' },
+        body: JSON.stringify({ publicKey: 'ecdsa-sha2-nistp256 AAAA', teamName: 'other-team' }),
+      }),
+      makeEnv(),
+      makeCtx()
+    );
+    expect(wrongTeam.status).toBe(403);
 
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(new Date('2026-12-17T00:00:00.000Z'));
-
-      // 3. Login produces signed envelope cookie + hashed DB token only
-      const loginRes = await hardenedWorker.fetch(
-        new Request('https://ssh.example.com/api/auth/password/login', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Origin: 'https://ssh.example.com',
-          },
-          body: JSON.stringify({ key: keyB64 }),
+    // 3. Body-supplied spoofed token is stripped (request without Access JWT header/cookie returns 401)
+    const spoofedToken = await hardenedWorker.fetch(
+      new Request('https://ssh.example.com/api/cf-ssh-ca/sign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://ssh.example.com' },
+        body: JSON.stringify({
+          publicKey: 'ecdsa-sha2-nistp256 AAAA',
+          teamName: ALLOWED_TEAM,
+          token: 'forged-body-jwt',
         }),
-        env,
-        makeCtx()
-      );
-      expect(loginRes.status).toBe(200);
-      const loginCookie = loginRes.headers.get('Set-Cookie') || '';
-      expect(loginCookie).toContain('session=v1.');
-      expect(loginCookie).toContain('Max-Age=43200');
-      expect(loginCookie).toContain('SameSite=Strict');
-      expect(loginCookie).toContain('HttpOnly');
-      expect(loginCookie).toContain('Secure');
-
-      const cookiePair = loginCookie.split(';')[0]; // session=v1.<exp>.<raw>.<mac>
-      const cookieVal = cookiePair.slice('session='.length);
-      const [ver, expStr, rawToken, macHex] = cookieVal.split('.');
-      expect(ver).toBe('v1');
-      expect(rawToken.startsWith('-1:')).toBe(true);
-      expect(macHex).toMatch(/^[0-9a-f]{64}$/);
-
-      // Database MUST store ONLY `-1:h:<64-hex>`, NEVER the raw token
-      expect(storedSessionTokens.size).toBe(1);
-      const [dbToken] = [...storedSessionTokens];
-      expect(dbToken).toMatch(/^-1:h:[0-9a-f]{64}$/);
-      expect(dbToken).not.toBe(rawToken);
-      expect(dbToken).not.toContain(rawToken);
-
-      // 4. Within 12h: authenticated /api/auth/me succeeds (preserving sibling cookies)
-      const meOk = await hardenedWorker.fetch(
-        new Request('https://ssh.example.com/api/auth/me', {
-          headers: { Cookie: `CF_Authorization=eyJ.abc.def; ${cookiePair}` },
-        }),
-        env,
-        makeCtx()
-      );
-      expect(meOk.status).toBe(200);
-
-      // 5. Security attacks rejected before reaching UserDBDO:
-      // 5a. Raw unsigned token rejected
-      const rawReplay = await hardenedWorker.fetch(
-        new Request('https://ssh.example.com/api/auth/me', {
-          headers: { Cookie: `session=${rawToken}` },
-        }),
-        env,
-        makeCtx()
-      );
-      expect(rawReplay.status).toBe(401);
-
-      // 5b. Leaked DB hash replayed as cookie rejected
-      const dbHashReplay = await hardenedWorker.fetch(
-        new Request('https://ssh.example.com/api/auth/me', {
-          headers: { Cookie: `session=${dbToken}` },
-        }),
-        env,
-        makeCtx()
-      );
-      expect(dbHashReplay.status).toBe(401);
-
-      // 5c. Tampered expiry timestamp rejected
-      const tamperedExp = Number(expStr) + 60_000;
-      const tamperedRes = await hardenedWorker.fetch(
-        new Request('https://ssh.example.com/api/auth/me', {
-          headers: { Cookie: `session=v1.${tamperedExp}.${rawToken}.${macHex}` },
-        }),
-        env,
-        makeCtx()
-      );
-      expect(tamperedRes.status).toBe(401);
-
-      // 5d. Duplicate session cookies rejected (cookie shadowing defense)
-      const dupRes = await hardenedWorker.fetch(
-        new Request('https://ssh.example.com/api/auth/me', {
-          headers: { Cookie: `${cookiePair}; ${cookiePair}` },
-        }),
-        env,
-        makeCtx()
-      );
-      expect(dupRes.status).toBe(401);
-
-      // 6. Advance time past 12 hours (still well inside DB's 7-day TTL!):
-      //    Server MUST reject with 401 AND schedule async purge of the DB row!
-      vi.advanceTimersByTime(12 * 60 * 60 * 1000 + 1000);
-      const waitUntilPromises: Promise<unknown>[] = [];
-      const expiredCtx = makeCtx();
-      (expiredCtx as unknown as { waitUntil: (p: Promise<unknown>) => void }).waitUntil = (p) => {
-        waitUntilPromises.push(p);
-      };
-      const expiredRes = await hardenedWorker.fetch(
-        new Request('https://ssh.example.com/api/auth/me', {
-          headers: { Cookie: cookiePair },
-        }),
-        env,
-        expiredCtx
-      );
-      expect(expiredRes.status).toBe(401);
-      await Promise.all(waitUntilPromises);
-      expect(deletedSessionTokens).toContain(dbToken);
-      expect(storedSessionTokens.size).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
+      }),
+      makeEnv(),
+      makeCtx()
+    );
+    expect(spoofedToken.status).toBe(401);
   });
 });

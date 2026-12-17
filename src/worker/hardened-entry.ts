@@ -8,12 +8,11 @@ export { RdpAuthorityDO } from './rdp-device-auth';
 export interface HardenedEnv extends Env {
   ALLOWED_ACCESS_AUD?: string;
   ALLOWED_ACCESS_EMAIL?: string;
+  ALLOWED_CF_TEAM?: string;
 }
 
-const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60; // 12 hours
-const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_SECONDS * 1000;
-const SESSION_CLOCK_SKEW_MS = 60 * 1000;
 const ACCESS_IDENTITY_TIMEOUT_MS = 4000;
+const CF_TEAM_NAME_RE = /^[a-z0-9-]+$/;
 
 const BASE_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
@@ -41,253 +40,16 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function importSessionHmacKey(env: HardenedEnv): Promise<CryptoKey> {
-  // Bound to both ADMIN_PASSWORD_HASH and ALLOWED_ACCESS_AUD (both Cloudflare Worker Secrets).
-  // Rotating ADMIN_PASSWORD_HASH automatically rotates this key and invalidates all sessions.
-  const material = `${env.ADMIN_PASSWORD_HASH?.trim() ?? ''}\n${env.ALLOWED_ACCESS_AUD?.trim() ?? ''}`;
-  return crypto.subtle.importKey(
-    'raw',
-    textEncoder.encode(material),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-}
-
-async function hmacHex(key: CryptoKey, message: string): Promise<string> {
-  const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode(message));
-  return bytesToHex(new Uint8Array(sig));
-}
-
-async function signCookieEnvelope(
-  key: CryptoKey,
-  expMs: number,
-  rawToken: string
-): Promise<string> {
-  const mac = await hmacHex(key, `cloudssh:hardened-cookie:v1\n${expMs}\n${rawToken}`);
-  return `v1.${expMs}.${rawToken}.${mac}`;
-}
-
-async function hashSessionTokenForDb(key: CryptoKey, rawToken: string): Promise<string | null> {
-  const colonIdx = rawToken.indexOf(':');
-  if (colonIdx <= 0) return null;
-  const routePrefix = rawToken.slice(0, colonIdx);
-  if (routePrefix !== '-1' && !/^[1-9]\d{0,15}$/.test(routePrefix)) return null;
-  const digest = await hmacHex(key, `cloudssh:hardened-session-db:v1\n${rawToken}`);
-  // Matches upstream UserDBDO proposed-token format: `<github_id>:h:<64-hex>`
-  return `${routePrefix}:h:${digest}`;
-}
-
-type UnwrapCookieResult = {
-  cookieHeader: string | null;
-  changed: boolean;
-  rejectedReason?: 'invalid_envelope' | 'expired' | 'duplicate_session';
-  expiredRawToken?: string;
-};
-
-async function unwrapIncomingSessionCookie(
-  cookieHeader: string | null,
-  hmacKey: CryptoKey
-): Promise<UnwrapCookieResult> {
-  if (!cookieHeader) return { cookieHeader: null, changed: false };
-
-  const parts = cookieHeader.split(';');
-  const otherParts: string[] = [];
-  const sessionValues: string[] = [];
-
-  for (const rawPart of parts) {
-    const trimmed = rawPart.trim();
-    if (!trimmed) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx === -1) {
-      otherParts.push(trimmed);
-      continue;
-    }
-    const name = trimmed.slice(0, eqIdx).trim();
-    const value = trimmed.slice(eqIdx + 1).trim();
-    if (name === 'session') {
-      sessionValues.push(value);
-    } else {
-      otherParts.push(trimmed);
-    }
+function normalizeTeamName(raw: string): string | null {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\.cloudflareaccess\.com$/, '');
+  if (!cleaned || cleaned.length > 64 || !CF_TEAM_NAME_RE.test(cleaned)) {
+    return null;
   }
-
-  if (sessionValues.length === 0) {
-    return { cookieHeader, changed: false };
-  }
-
-  const rebuiltWithoutSession = otherParts.length > 0 ? otherParts.join('; ') : null;
-
-  // Reject duplicate session cookies to prevent cookie-shadowing parser differentials.
-  if (sessionValues.length > 1) {
-    return {
-      cookieHeader: rebuiltWithoutSession,
-      changed: true,
-      rejectedReason: 'duplicate_session',
-    };
-  }
-
-  const envelope = sessionValues[0];
-  const segments = envelope.split('.');
-  if (segments.length !== 4 || segments[0] !== 'v1') {
-    return {
-      cookieHeader: rebuiltWithoutSession,
-      changed: true,
-      rejectedReason: 'invalid_envelope',
-    };
-  }
-
-  const [, expStr, rawToken, macHex] = segments;
-  if (
-    !/^\d{13,16}$/.test(expStr) ||
-    !/^[0-9a-f]{64}$/.test(macHex) ||
-    rawToken.length === 0 ||
-    rawToken.length > 192 ||
-    /[\s;.]/.test(rawToken)
-  ) {
-    return {
-      cookieHeader: rebuiltWithoutSession,
-      changed: true,
-      rejectedReason: 'invalid_envelope',
-    };
-  }
-
-  const expMs = Number(expStr);
-  if (!Number.isSafeInteger(expMs)) {
-    return {
-      cookieHeader: rebuiltWithoutSession,
-      changed: true,
-      rejectedReason: 'invalid_envelope',
-    };
-  }
-
-  const expectedMac = await hmacHex(hmacKey, `cloudssh:hardened-cookie:v1\n${expMs}\n${rawToken}`);
-  if (!timingSafeEqualString(macHex, expectedMac)) {
-    return {
-      cookieHeader: rebuiltWithoutSession,
-      changed: true,
-      rejectedReason: 'invalid_envelope',
-    };
-  }
-
-  const now = Date.now();
-  // Enforce strict server-side 12-hour TTL (and reject absurd far-future timestamps).
-  if (now >= expMs || expMs - now > SESSION_MAX_AGE_MS + SESSION_CLOCK_SKEW_MS) {
-    return {
-      cookieHeader: rebuiltWithoutSession,
-      changed: true,
-      rejectedReason: 'expired',
-      expiredRawToken: rawToken,
-    };
-  }
-
-  const rebuiltWithRaw = [...otherParts, `session=${rawToken}`].join('; ');
-  return { cookieHeader: rebuiltWithRaw, changed: true };
-}
-
-function wrapUserDbStub(stub: DurableObjectStub, hmacKey: CryptoKey): DurableObjectStub {
-  return new Proxy(stub, {
-    get(target, prop) {
-      if (prop === 'fetch') {
-        return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-          const urlStr =
-            typeof input === 'string'
-              ? input
-              : input instanceof URL
-                ? input.toString()
-                : input.url;
-          const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-
-          let pathname = '';
-          try {
-            pathname = new URL(urlStr).pathname;
-          } catch {
-            return target.fetch(input, init);
-          }
-
-          if (
-            method !== 'POST' ||
-            (pathname !== '/internal/session/create' &&
-              pathname !== '/internal/session/verify' &&
-              pathname !== '/internal/session/delete')
-          ) {
-            return target.fetch(input, init);
-          }
-
-          let body: Record<string, unknown>;
-          try {
-            if (init?.body !== undefined && init.body !== null) {
-              body = JSON.parse(String(init.body)) as Record<string, unknown>;
-            } else if (input instanceof Request) {
-              body = (await input.json()) as Record<string, unknown>;
-            } else {
-              body = {};
-            }
-          } catch {
-            return Response.json({ error: 'Invalid session request body' }, { status: 400 });
-          }
-
-          const rawToken = typeof body.token === 'string' ? body.token : '';
-          const dbToken = await hashSessionTokenForDb(hmacKey, rawToken);
-          if (!dbToken) {
-            if (pathname === '/internal/session/verify') {
-              return Response.json({ error: 'Invalid or expired session' }, { status: 401 });
-            }
-            if (pathname === '/internal/session/delete') {
-              return Response.json({ success: true });
-            }
-            return Response.json({ error: 'Invalid session token' }, { status: 400 });
-          }
-
-          const forwardedReq = new Request(urlStr, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...body, token: dbToken }),
-          });
-          const res = await target.fetch(forwardedReq);
-
-          if (pathname === '/internal/session/create' && res.ok) {
-            const created = await res.json<{ token?: string; expires_at?: string }>();
-            if (created.token !== dbToken) {
-              return Response.json({ error: 'Session storage integrity error' }, { status: 500 });
-            }
-            // Return the raw token to auth.ts so Set-Cookie is then signed by applyResponseHardening;
-            // only the HMAC-SHA256 hash (`-1:h:<hex>`) was persisted in UserDBDO SQLite.
-            return Response.json({
-              ...created,
-              token: rawToken,
-              expires_at: new Date(Date.now() + SESSION_MAX_AGE_MS).toISOString(),
-            });
-          }
-
-          return res;
-        };
-      }
-
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-}
-
-function wrapUserDbNamespace(
-  ns: DurableObjectNamespace,
-  hmacKey: CryptoKey
-): DurableObjectNamespace {
-  return new Proxy(ns, {
-    get(target, prop) {
-      if (prop === 'get' || prop === 'getByName') {
-        const original = Reflect.get(target, prop, target) as (...args: unknown[]) => DurableObjectStub;
-        return (...args: unknown[]) => wrapUserDbStub(original.apply(target, args), hmacKey);
-      }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
+  return cleaned;
 }
 
 function makeHardenedJson(body: Record<string, unknown>, status: number): Response {
@@ -334,8 +96,9 @@ function isDisabledRoute(url: URL): boolean {
     return true;
   }
 
-  // 4. Disable GitHub OAuth & Admin GitHub binding routes (strict standalone password + Access mode)
+  // 4. Disable password login, GitHub OAuth, and Admin GitHub binding (strict cf_access mode)
   if (
+    path === '/api/auth/password/login' ||
     path === '/api/auth/github' ||
     path === '/api/auth/callback' ||
     path === '/api/admin/github-binding' ||
@@ -345,45 +108,6 @@ function isDisabledRoute(url: URL): boolean {
   }
 
   return false;
-}
-
-async function hardenSessionCookie(cookie: string, hmacKey: CryptoKey): Promise<string> {
-  if (!/^session=/i.test(cookie.trim())) return cookie;
-
-  // Keep logout cookie clearing (Max-Age=0) intact, only harden SameSite/flags
-  const isClearing = /;\s*Max-Age=0(?:\s*;|$)/i.test(cookie);
-  let hardened = cookie;
-
-  if (!isClearing) {
-    const match = /^(\s*session=)([^;]*)(.*)$/i.exec(hardened);
-    if (match && match[2].trim()) {
-      const rawToken = match[2].trim();
-      const expMs = Date.now() + SESSION_MAX_AGE_MS;
-      const signedValue = await signCookieEnvelope(hmacKey, expMs, rawToken);
-      hardened = `${match[1]}${signedValue}${match[3]}`;
-    }
-
-    if (/;\s*Max-Age=\d+/i.test(hardened)) {
-      hardened = hardened.replace(/;\s*Max-Age=\d+/i, `; Max-Age=${SESSION_MAX_AGE_SECONDS}`);
-    } else {
-      hardened += `; Max-Age=${SESSION_MAX_AGE_SECONDS}`;
-    }
-  }
-
-  if (/;\s*SameSite=[A-Za-z]+/i.test(hardened)) {
-    hardened = hardened.replace(/;\s*SameSite=[A-Za-z]+/i, '; SameSite=Strict');
-  } else {
-    hardened += '; SameSite=Strict';
-  }
-
-  if (!/;\s*HttpOnly(?:\s*;|$)/i.test(hardened)) {
-    hardened += '; HttpOnly';
-  }
-  if (!/;\s*Secure(?:\s*;|$)/i.test(hardened)) {
-    hardened += '; Secure';
-  }
-
-  return hardened;
 }
 
 type HeadersWithMultiSetCookie = Headers & {
@@ -403,11 +127,20 @@ function getSetCookies(headers: Headers): string[] {
   return single ? [single] : [];
 }
 
-async function applyResponseHardening(
-  response: Response,
-  url: URL,
-  hmacKey: CryptoKey
-): Promise<Response> {
+function hardenCookieAttributes(cookie: string): string {
+  if (!/^session=/i.test(cookie.trim())) return cookie;
+  let hardened = cookie;
+  if (/;\s*SameSite=[A-Za-z]+/i.test(hardened)) {
+    hardened = hardened.replace(/;\s*SameSite=[A-Za-z]+/i, '; SameSite=Strict');
+  } else {
+    hardened += '; SameSite=Strict';
+  }
+  if (!/;\s*HttpOnly(?:\s*;|$)/i.test(hardened)) hardened += '; HttpOnly';
+  if (!/;\s*Secure(?:\s*;|$)/i.test(hardened)) hardened += '; Secure';
+  return hardened;
+}
+
+function applyResponseHardening(response: Response, url: URL): Response {
   // Never wrap or recreate WebSocket 101 Switching Protocols responses.
   if (response.status === 101 || (response as Response & { webSocket?: WebSocket | null }).webSocket) {
     return response;
@@ -432,7 +165,7 @@ async function applyResponseHardening(
   if (cookies.length > 0) {
     headers.delete('Set-Cookie');
     for (const cookie of cookies) {
-      headers.append('Set-Cookie', await hardenSessionCookie(cookie, hmacKey));
+      headers.append('Set-Cookie', hardenCookieAttributes(cookie));
     }
   }
 
@@ -444,11 +177,16 @@ async function applyResponseHardening(
 }
 
 async function verifyHardenedAccess(
-  request: Request,
   url: URL,
   env: HardenedEnv,
   ctx?: Pick<ExecutionContext, 'access'>
-): Promise<{ ok: true; identity: Awaited<ReturnType<NonNullable<ExecutionContext['access']>['getIdentity']>> } | { ok: false; reason: string }> {
+): Promise<
+  | {
+      ok: true;
+      identity: Awaited<ReturnType<NonNullable<ExecutionContext['access']>['getIdentity']>>;
+    }
+  | { ok: false; reason: string }
+> {
   // 1. Require exact expected hostname when BASE_URL is configured (blocks unexpected routes)
   if (env.BASE_URL) {
     try {
@@ -461,11 +199,15 @@ async function verifyHardenedAccess(
     }
   }
 
-  // 2. Fail closed if hardening env vars or admin password hash are missing
+  // 2. Enforce strict cf_access mode (fail closed if misconfigured or if password mode overrides it)
   const expectedAud = env.ALLOWED_ACCESS_AUD?.trim() ?? '';
   const expectedEmail = env.ALLOWED_ACCESS_EMAIL?.trim().toLowerCase() ?? '';
-  const adminHash = env.ADMIN_PASSWORD_HASH?.trim() ?? '';
-  if (!expectedAud || !expectedEmail || !adminHash) {
+  if (
+    env.CF_ACCESS !== 'true' ||
+    !expectedAud ||
+    !expectedEmail ||
+    (env.ADMIN_PASSWORD_HASH && env.ADMIN_PASSWORD_HASH.trim() !== '')
+  ) {
     return { ok: false, reason: 'hardening_misconfigured' };
   }
 
@@ -496,6 +238,52 @@ async function verifyHardenedAccess(
   }
 }
 
+async function sanitizeSshCaSignRequest(
+  request: Request,
+  url: URL,
+  env: HardenedEnv
+): Promise<{ ok: true; request: Request } | { ok: false; response: Response }> {
+  if (request.headers.get('Origin') !== url.origin) {
+    return { ok: false, response: makeHardenedJson({ error: 'Forbidden' }, 403) };
+  }
+
+  let body: { publicKey?: unknown; teamName?: unknown; token?: unknown };
+  try {
+    body = await request.json<{ publicKey?: unknown; teamName?: unknown; token?: unknown }>();
+  } catch {
+    return { ok: false, response: makeHardenedJson({ error: 'Invalid JSON body' }, 400) };
+  }
+
+  const requestedTeam =
+    typeof body.teamName === 'string' ? normalizeTeamName(body.teamName) : null;
+  if (!requestedTeam) {
+    return { ok: false, response: makeHardenedJson({ error: 'Invalid team name' }, 400) };
+  }
+
+  // Pin Cloudflare Zero Trust team domain when ALLOWED_CF_TEAM secret is configured
+  const expectedTeamRaw = env.ALLOWED_CF_TEAM?.trim() ?? '';
+  if (expectedTeamRaw) {
+    const expectedTeam = normalizeTeamName(expectedTeamRaw);
+    if (!expectedTeam || !timingSafeEqualString(requestedTeam, expectedTeam)) {
+      console.warn(JSON.stringify({ event: 'hardened_ssh_ca_denied', reason: 'team_mismatch' }));
+      return { ok: false, response: makeHardenedJson({ error: 'Forbidden team' }, 403) };
+    }
+  }
+
+  // Strip any body-supplied token so signing always uses the authenticated Access JWT from request headers/cookies
+  const headers = new Headers(request.headers);
+  headers.set('Content-Type', 'application/json');
+  const cleanRequest = new Request(request.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      publicKey: body.publicKey,
+      teamName: requestedTeam,
+    }),
+  });
+  return { ok: true, request: cleanRequest };
+}
+
 export default {
   async fetch(
     request: Request,
@@ -514,8 +302,8 @@ export default {
       return makeHardenedJson({ error: 'HTTPS Required' }, 403);
     }
 
-    // Layer 1: Mandatory Cloudflare Access verification (AUD + owner email)
-    const gate = await verifyHardenedAccess(request, url, env, ctx);
+    // Layer 1: Mandatory Cloudflare Access verification (AUD + owner email + strict cf_access mode)
+    const gate = await verifyHardenedAccess(url, env, ctx);
     if (!gate.ok) {
       console.warn(JSON.stringify({ event: 'hardened_gate_denied', reason: gate.reason, path: url.pathname }));
       return makeHardenedJson({ error: 'Forbidden' }, 403);
@@ -526,56 +314,12 @@ export default {
       return makeHardenedJson({ error: 'Not Found' }, 404);
     }
 
-    // Layer 3: Derive per-secret HMAC key for server-side 12h session TTL & hashed DB session storage
-    const hmacKey = await importSessionHmacKey(env);
-    const wrappedUserDb = wrapUserDbNamespace(env.USER_DB, hmacKey);
-    const hardenedEnv = new Proxy(env, {
-      get(target, prop) {
-        if (prop === 'USER_DB') return wrappedUserDb;
-        const value = Reflect.get(target, prop, target);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-
-    // Verify and unwrap incoming signed session cookie before forwarding to upstream app
+    // Layer 3: Pin Cloudflare SSH CA signing requests to the configured Zero Trust team
     let forwardedRequest = request;
-    const unwrapped = await unwrapIncomingSessionCookie(request.headers.get('Cookie'), hmacKey);
-    if (unwrapped.changed) {
-      const headers = new Headers(request.headers);
-      if (unwrapped.cookieHeader) {
-        headers.set('Cookie', unwrapped.cookieHeader);
-      } else {
-        headers.delete('Cookie');
-      }
-      forwardedRequest = new Request(request, { headers });
-    }
-    if (unwrapped.rejectedReason) {
-      console.warn(
-        JSON.stringify({
-          event: 'hardened_session_rejected',
-          reason: unwrapped.rejectedReason,
-          path: url.pathname,
-        })
-      );
-      // Best-effort async purge of expired session row from UserDBDO SQLite
-      if (unwrapped.rejectedReason === 'expired' && unwrapped.expiredRawToken) {
-        const routePrefix = unwrapped.expiredRawToken.split(':')[0];
-        if (routePrefix === '-1') {
-          const cleanup = wrappedUserDb
-            .get(wrappedUserDb.idFromName(routePrefix))
-            .fetch(
-              new Request('http://internal/internal/session/delete', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token: unwrapped.expiredRawToken }),
-              })
-            )
-            .catch(() => null);
-          if (typeof ctx?.waitUntil === 'function') {
-            ctx.waitUntil(cleanup);
-          }
-        }
-      }
+    if (url.pathname === '/api/cf-ssh-ca/sign' && request.method === 'POST') {
+      const sanitized = await sanitizeSshCaSignRequest(request, url, env);
+      if (!sanitized.ok) return sanitized.response;
+      forwardedRequest = sanitized.request;
     }
 
     // Reuse the verified Access identity for this invocation to avoid duplicate getIdentity() calls
@@ -590,9 +334,9 @@ export default {
     };
 
     // Invoke upstream CloudSSH without rdpAssets (disables RDP completely and avoids bundling WASM)
-    let response = await app.fetch(forwardedRequest, hardenedEnv, forwardedCtx);
+    let response = await app.fetch(forwardedRequest, env, forwardedCtx);
 
-    // Layer 4: Sanitize /api/config so frontend cleanly hides disabled features
+    // Layer 4: Sanitize /api/config so frontend cleanly hides disabled features while enabling CF SSH CA
     if (url.pathname === '/api/config' && response.status === 200) {
       try {
         const config = await response.json<Record<string, unknown>>();
@@ -607,7 +351,7 @@ export default {
       }
     }
 
-    // Layer 5: Sign & tighten session cookies and inject strict security headers
-    return applyResponseHardening(response, url, hmacKey);
+    // Layer 5: Inject strict security headers on all non-WebSocket responses
+    return applyResponseHardening(response, url);
   },
 };
